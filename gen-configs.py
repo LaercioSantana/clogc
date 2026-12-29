@@ -20,6 +20,7 @@ import difflib
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -331,6 +332,21 @@ def read_text(path: Path) -> str | None:
     return path.read_text(encoding="utf-8") if path.is_file() else None
 
 
+def backup_path_for(path: Path, when: datetime | None = None) -> Path:
+    """Timestamped backup path ``<path>.<YYYYMMDD-HHMMSS>.bak``.
+
+    Never clobbers an existing backup: if the generated name is already taken
+    (e.g. two runs within the same second), a numeric suffix is appended.
+    """
+    ts = (when or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    candidate = Path(f"{path}.{ts}.bak")
+    n = 1
+    while candidate.exists():
+        candidate = Path(f"{path}.{ts}-{n}.bak")
+        n += 1
+    return candidate
+
+
 def compute_diff(old: str | None, new: str, name: str) -> str:
     old_lines = old.splitlines(keepends=True) if old is not None else []
     new_lines = new.splitlines(keepends=True)
@@ -373,7 +389,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--diff-out", metavar="PATH", default=None,
                         help="write the diff to PATH instead of stdout")
     parser.add_argument("--backup", action="store_true",
-                        help="write <file>.bak before overwriting")
+                        help="write a timestamped <file>.bak before overwriting")
     parser.add_argument("--check", action="store_true",
                         help="like --dry-run; exit 2 if any target would change")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -453,7 +469,7 @@ def main(argv=None) -> int:
             if old == content:
                 continue
             if args.backup and old is not None:
-                Path(str(path) + ".bak").write_text(old, encoding="utf-8")
+                backup_path_for(path).write_text(old, encoding="utf-8")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
 

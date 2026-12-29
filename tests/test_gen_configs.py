@@ -12,6 +12,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 # gen-configs.py has a hyphen, so load it explicitly by path.
@@ -416,14 +417,29 @@ class TestCli(unittest.TestCase):
 
     def test_backup(self):
         run_main(self.env.argv("--backup"))
-        # models.ini did not exist before -> no .bak for it
-        self.assertFalse(Path(str(self.env.ini_path) + ".bak").exists())
-        # opencode.json existed -> .bak must hold the original content
-        bak = Path(str(self.env.oc_path) + ".bak")
-        self.assertTrue(bak.exists())
-        oc_bak = json.loads(bak.read_text())
-        self.assertEqual(oc_bak["provider"], {})          # original empty provider block
+        self.assertEqual(list(self.env.dir.glob("models.ini.*.bak")), [])
+        baks = list(self.env.dir.glob("opencode.json.*.bak"))
+        self.assertEqual(len(baks), 1)
+        oc_bak = json.loads(baks[0].read_text())
+        self.assertEqual(oc_bak["provider"], {})
         self.assertEqual(oc_bak["permission"], {"webfetch": "allow"})
+
+    def test_backup_path_is_timestamped(self):
+        ini = self.env.ini_path
+        b1 = gen_configs.backup_path_for(ini, when=datetime(2026, 12, 28, 22, 30, 1))
+        b2 = gen_configs.backup_path_for(ini, when=datetime(2026, 12, 28, 22, 30, 2))
+        self.assertEqual(b1.name, "models.ini.20261228-223001.bak")
+        self.assertEqual(b2.name, "models.ini.20261228-223002.bak")
+        self.assertNotEqual(b1, b2)
+
+    def test_backup_path_never_clobbers(self):
+        when = datetime(2026, 12, 28, 22, 30, 1)
+        first = gen_configs.backup_path_for(self.env.ini_path, when=when)
+        first.write_text("x", encoding="utf-8")
+        second = gen_configs.backup_path_for(self.env.ini_path, when=when)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second.name, "models.ini.20261228-223001-1.bak")
+        self.assertFalse(second.exists())
 
     def test_diff_to_stdout_and_no_write(self):
         code, out, err = run_main(self.env.argv("--diff", "--dry-run"))

@@ -286,7 +286,7 @@ diff). This is a testable property and underpins `--check`.
 | `--dry-run` | — | off | Validate + compute, **no writes**; print summary. |
 | `--diff` | `-d` | off | Print unified diff to stdout. |
 | `--diff-out` | — | stdout | Write diff/patch to a file instead of stdout. |
-| `--backup` | — | off | Write `<file>.bak` before overwriting. |
+| `--backup` | — | off | Write a timestamped `<file>.<YYYYMMDD-HHMMSS>.bak` before overwriting (never clobbers a previous backup). |
 | `--check` | — | off | Like `--dry-run`; exit non-zero if on-disk differs from generated. |
 | `--verbose` | `-v` | off | Verbose logging. |
 | `--quiet` | `-q` | off | Suppress summary. |
@@ -362,7 +362,8 @@ Non-fatal (warning to stderr, generation proceeds):
   the change.
 - Idempotent: a second run yields no diff; `--check` exits `0` when up to date and `2`
   when pending.
-- `--backup` creates `<file>.bak` before overwriting.
+- `--backup` creates a timestamped `<file>.<YYYYMMDD-HHMMSS>.bak` before overwriting;
+  repeated runs never clobber earlier backups (a numeric suffix is added on collision).
 - Duplicate profile IDs → exit `1`.
 - Exit codes `0` / `1` / `2` as specified in 6.4.
 
@@ -385,6 +386,8 @@ Non-fatal (warning to stderr, generation proceeds):
 10. A profile may be **models.ini-only** via an explicit empty `providers` list (`[]`):
     it is emitted into `models.ini` but not exposed under any opencode provider. This
     lets models served by llama.cpp but not surfaced to the agent coexist in one catalog.
+11. `--backup` writes **timestamped** backups (`<file>.<YYYYMMDD-HHMMSS>.bak`) and never
+    clobbers a previous backup; a numeric suffix is appended when generated names collide.
 
 ## 10. Future / not in scope
 
