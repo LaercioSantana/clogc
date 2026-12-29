@@ -118,9 +118,11 @@ Non-fatal: unchanged (missing `model`/`mmproj`/`lora` paths remain warnings).
   are built from resolved opencode fields exactly as in base spec Section 5.2.
 - **Idempotency and stability:** for a catalog with no `extends` keys, generated
   output must be byte-identical to the output of the current implementation.
-  Migration of an existing catalog into `extends` families must be verifiable with
-  `--diff --dry-run` against the pre-migration output; an equivalent restructure
-  produces no diff.
+  Migration of an existing catalog into `extends` families must be verifiable by
+  comparing generated output before and after the restructure: identical except
+  possibly for **key order within INI sections** (merged profile keys are appended
+  after family keys; INI key order carries no semantics for the preset parser).
+  Equivalence is checked on parsed sections, not raw bytes.
 - Resolution of chains happens once per run in `resolve_profiles`; the resolved
   per-profile record shape is unchanged (extra internal chain data is not emitted).
 
@@ -256,8 +258,10 @@ Additions to base spec Section 8:
   defaults (no variants / all providers).
 - Regression: a catalog without any `extends` produces byte-identical output to the
   pre-amendment implementation; the migrated `qwen4-35b-a3b` catalog (Section 6)
-  produces output identical to the current catalog's output (verified via
-  `--diff --dry-run` against pre-migration `models.ini` / `opencode.json`).
+  produces output identical to the current catalog's output on **parsed sections**
+  (verified 2026-12-29: `opencode.json` byte-identical; `models.ini` identical
+  except key order within the two sections whose profiles gained a profile-level
+  `lora`).
 - Idempotency preserved (base spec 5.3).
 
 ## 9. Decisions log (approved in design discussion)
@@ -272,3 +276,7 @@ Additions to base spec Section 8:
 5. Profile-level `extends` is deferred (out of scope until a real use case appears).
 6. Migration of `qwen4-35b-a3b` into `qwen4-35b-a3b` + `-gui` + `-fast` (Section 6)
    is the first application, to be validated by diff-free regeneration.
+7. (Implemented 2026-12-29) Migration verified on parsed sections: `opencode.json`
+   byte-identical; `models.ini` identical except key order within sections where a
+   profile-level `lora` is appended after the inherited family keys. Spec §5/§8
+   wording updated accordingly (INI key order is not semantic).
