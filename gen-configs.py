@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover - environment guard
     sys.stderr.write("gen-configs: PyYAML is required (pip install pyyaml)\n")
     sys.exit(1)
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 CATALOG_SCHEMA_VERSION = 1
 DEFAULT_LIMIT_OUTPUT = 32768
 DEFAULT_NPM = "@ai-sdk/openai-compatible"
@@ -84,6 +84,7 @@ def validate_catalog(cat: dict) -> None:
 
     provider_names = set(providers.keys())
     seen_ids: set[str] = set()
+    fam_by_id: dict[str, dict] = {}
 
     for fam in families:
         if not isinstance(fam, dict):
@@ -91,6 +92,9 @@ def validate_catalog(cat: dict) -> None:
         fam_id = fam.get("id")
         if not isinstance(fam_id, str) or not fam_id.strip():
             raise CatalogError("each family needs a non-empty string 'id'")
+        if fam_id in fam_by_id:
+            raise CatalogError(f"duplicate family id: '{fam_id}'")
+        fam_by_id[fam_id] = fam
         profiles = fam.get("profiles")
         if not isinstance(profiles, list) or not profiles:
             raise CatalogError(f"family '{fam_id}' must have at least one profile")
@@ -136,6 +140,29 @@ def validate_catalog(cat: dict) -> None:
                             f"profile '{pid}': efforts entries must be non-empty strings"
                         )
 
+    # Family inheritance (family-extends-spec §4): extends must reference an
+    # existing family, must not be self, and chains must be acyclic.
+    for fam in families:
+        fam_id = fam["id"]
+        ext = fam.get("extends")
+        if ext is None:
+            continue
+        if not isinstance(ext, str) or not ext.strip():
+            raise CatalogError(f"family '{fam_id}': 'extends' must be a non-empty string")
+        if ext == fam_id:
+            raise CatalogError(f"family '{fam_id}' cannot extend itself")
+        if ext not in fam_by_id:
+            raise CatalogError(f"family '{fam_id}' extends unknown family '{ext}'")
+        seen: set[str] = {fam_id}
+        cur = ext
+        while cur is not None:
+            if cur in seen:
+                raise CatalogError(
+                    f"family '{fam_id}' has a circular 'extends' chain (cycle at '{cur}')"
+                )
+            seen.add(cur)
+            cur = fam_by_id[cur].get("extends")
+
 
 # --------------------------------------------------------------------------
 # Resolution
@@ -160,17 +187,46 @@ def family_llama_base(fam: dict) -> dict:
     return base
 
 
+def family_chain(fam_by_id: dict, fam: dict) -> list[dict]:
+    """Ancestor chain for a family, root-most first, the family itself last.
+
+    Validation guarantees extends targets exist and are acyclic; the visited
+    set keeps resolution total even if that invariant were ever broken.
+    """
+    chain: list[dict] = []
+    seen: set[str] = set()
+    cur = fam
+    while cur is not None:
+        if cur["id"] in seen:
+            raise CatalogError(f"circular 'extends' chain at family '{cur['id']}'")
+        seen.add(cur["id"])
+        chain.append(cur)
+        ext = cur.get("extends")
+        cur = fam_by_id.get(ext) if ext else None
+    chain.reverse()
+    return chain
+
+
 def resolve_profiles(cat: dict) -> list[dict]:
-    """Flatten families into resolved profile records (catalog order preserved)."""
+    """Flatten families into resolved profile records (catalog order preserved).
+
+    With family ``extends`` (family-extends-spec §3), each family resolves
+    through its ancestor chain root-most first. Merges stay shallow at every
+    level: nested blocks and lists are replaced wholesale, later wins.
+    """
     llama_defaults = cat["llama_defaults"]
     all_providers = list(cat["providers"].keys())
+    fam_by_id = {fam["id"]: fam for fam in cat["families"]}
     resolved: list[dict] = []
 
     for fam in cat["families"]:
-        fam_base = family_llama_base(fam)
-        fam_opencode = fam.get("opencode") or {}
-        fam_efforts = fam.get("efforts")
-        fam_providers = fam.get("providers")
+        chain = family_chain(fam_by_id, fam)
+
+        fam_base: dict = {}
+        fam_opencode: dict = {}
+        for member in chain:
+            fam_base = merge_dicts(fam_base, family_llama_base(member))
+            fam_opencode = merge_dicts(fam_opencode, member.get("opencode") or {})
 
         for prof in fam["profiles"]:
             llama = merge_dicts(llama_defaults, fam_base, prof.get("set") or {})
@@ -179,11 +235,17 @@ def resolve_profiles(cat: dict) -> list[dict]:
 
             efforts = prof.get("efforts")
             if efforts is None:
-                efforts = fam_efforts
+                for member in reversed(chain):
+                    if member.get("efforts") is not None:
+                        efforts = member["efforts"]
+                        break
 
             providers = prof.get("providers")
             if providers is None:
-                providers = fam_providers
+                for member in reversed(chain):
+                    if member.get("providers") is not None:
+                        providers = member["providers"]
+                        break
             if providers is None:
                 providers = all_providers
 

@@ -57,6 +57,41 @@ def minimal_catalog() -> dict:
     }
 
 
+def inheritance_catalog() -> dict:
+    """Three-level extends chain: base -> child -> grandchild (spec §6 shape)."""
+    cat = minimal_catalog()
+    cat["llama_defaults"] = {"flash-attn": "on"}
+    cat["families"] = [
+        {
+            "id": "base",
+            "model": "/base.gguf",
+            "efforts": ["high", "low"],
+            "providers": ["desktop"],
+            "set": {"temp": 1.0, "c": 1000, "n-cpu-moe": 99},
+            "opencode": {
+                "reasoning": True,
+                "context": 1000,
+                "cost": {"input": 0.2, "output": 1.2},
+                "modalities": {"input": ["image", "text"], "output": ["text"]},
+            },
+            "profiles": [{"id": "base-model"}],
+        },
+        {
+            "id": "child",
+            "extends": "base",
+            "set": {"c": 2000},
+            "profiles": [{"id": "child-model"}],
+        },
+        {
+            "id": "grandchild",
+            "extends": "child",
+            "opencode": {"context": 3000},
+            "profiles": [{"id": "grandchild-model"}],
+        },
+    ]
+    return cat
+
+
 def run_main(argv):
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -187,6 +222,59 @@ class TestValidation(unittest.TestCase):
             gen_configs.validate_catalog(cat)
 
 
+class TestExtendsValidation(unittest.TestCase):
+    def test_valid_deep_chain_passes(self):
+        gen_configs.validate_catalog(inheritance_catalog())  # no raise
+
+    def test_duplicate_family_ids(self):
+        cat = minimal_catalog()
+        cat["families"].append(copy.deepcopy(cat["families"][0]))
+        with self.assertRaises(gen_configs.CatalogError) as ctx:
+            gen_configs.validate_catalog(cat)
+        self.assertIn("duplicate family id", str(ctx.exception))
+
+    def test_extends_unknown_family(self):
+        cat = minimal_catalog()
+        cat["families"][0]["extends"] = "nope"
+        with self.assertRaises(gen_configs.CatalogError) as ctx:
+            gen_configs.validate_catalog(cat)
+        self.assertIn("extends unknown family 'nope'", str(ctx.exception))
+
+    def test_extends_self(self):
+        cat = minimal_catalog()
+        cat["families"][0]["extends"] = "demo"
+        with self.assertRaises(gen_configs.CatalogError) as ctx:
+            gen_configs.validate_catalog(cat)
+        self.assertIn("cannot extend itself", str(ctx.exception))
+
+    def test_extends_must_be_string(self):
+        cat = minimal_catalog()
+        cat["families"][0]["extends"] = ["demo"]
+        with self.assertRaises(gen_configs.CatalogError) as ctx:
+            gen_configs.validate_catalog(cat)
+        self.assertIn("'extends' must be a non-empty string", str(ctx.exception))
+
+    def test_extends_two_level_cycle(self):
+        cat = minimal_catalog()
+        cat["families"] = [
+            {"id": "a", "extends": "b", "profiles": [{"id": "a-model"}]},
+            {"id": "b", "extends": "a", "profiles": [{"id": "b-model"}]},
+        ]
+        with self.assertRaises(gen_configs.CatalogError) as ctx:
+            gen_configs.validate_catalog(cat)
+        self.assertIn("circular 'extends' chain", str(ctx.exception))
+
+    def test_extends_longer_cycle(self):
+        cat = minimal_catalog()
+        cat["families"] = [
+            {"id": "a", "extends": "b", "profiles": [{"id": "a-model"}]},
+            {"id": "b", "extends": "c", "profiles": [{"id": "b-model"}]},
+            {"id": "c", "extends": "a", "profiles": [{"id": "c-model"}]},
+        ]
+        with self.assertRaises(gen_configs.CatalogError):
+            gen_configs.validate_catalog(cat)
+
+
 # --------------------------------------------------------------------------
 # Unit: resolution precedence
 # --------------------------------------------------------------------------
@@ -231,6 +319,71 @@ class TestResolveProfiles(unittest.TestCase):
         prof = gen_configs.resolve_profiles(cat)[0]
         self.assertEqual(prof["opencode"]["context"], 2000)
         self.assertTrue(prof["opencode"]["reasoning"])
+
+
+class TestResolveProfilesExtends(unittest.TestCase):
+    def _profiles(self):
+        return {p["id"]: p for p in gen_configs.resolve_profiles(inheritance_catalog())}
+
+    def test_child_inherits_family_set_and_overrides(self):
+        profs = self._profiles()
+        # inherited from base: n-cpu-moe; overridden in child: c; default temp absent
+        self.assertEqual(profs["child-model"]["llama"]["n-cpu-moe"], 99)
+        self.assertEqual(profs["child-model"]["llama"]["c"], 2000)
+
+    def test_multilevel_chain_llama_resolution(self):
+        profs = self._profiles()
+        # grandchild declares no c -> child's 2000 wins over base's 1000
+        self.assertEqual(profs["grandchild-model"]["llama"]["c"], 2000)
+        self.assertEqual(profs["grandchild-model"]["llama"]["n-cpu-moe"], 99)
+
+    def test_model_shortcut_inherited_through_chain(self):
+        profs = self._profiles()
+        for pid in ("child-model", "grandchild-model"):
+            self.assertEqual(profs[pid]["llama"]["model"], "/base.gguf")
+
+    def test_child_model_shortcut_overrides_ancestor(self):
+        cat = inheritance_catalog()
+        cat["families"][1]["model"] = "/child.gguf"
+        profs = {p["id"]: p for p in gen_configs.resolve_profiles(cat)}
+        self.assertEqual(profs["child-model"]["llama"]["model"], "/child.gguf")
+        self.assertEqual(profs["grandchild-model"]["llama"]["model"], "/child.gguf")
+
+    def test_opencode_inherited_through_chain(self):
+        profs = self._profiles()
+        gc = profs["grandchild-model"]["opencode"]
+        self.assertEqual(gc["context"], 3000)          # grandchild override
+        self.assertTrue(gc["reasoning"])               # inherited from base
+        self.assertEqual(gc["cost"], {"input": 0.2, "output": 1.2})
+
+    def test_efforts_falls_back_to_nearest_ancestor(self):
+        profs = self._profiles()
+        self.assertEqual(profs["child-model"]["efforts"], ["high", "low"])
+        self.assertEqual(profs["grandchild-model"]["efforts"], ["high", "low"])
+
+    def test_providers_falls_back_to_nearest_ancestor(self):
+        profs = self._profiles()
+        self.assertEqual(profs["child-model"]["providers"], ["desktop"])
+        self.assertEqual(profs["grandchild-model"]["providers"], ["desktop"])
+
+    def test_shallow_merge_nested_block_replaced_wholesale(self):
+        cat = inheritance_catalog()
+        cat["families"][1]["opencode"] = {"modalities": {"input": ["text"]}}
+        profs = {p["id"]: p for p in gen_configs.resolve_profiles(cat)}
+        # base declared input+output; child's block replaces it entirely
+        self.assertEqual(profs["child-model"]["opencode"]["modalities"], {"input": ["text"]})
+
+    def test_lists_replaced_not_concatenated(self):
+        cat = inheritance_catalog()
+        cat["families"][1]["efforts"] = ["xhigh"]
+        profs = {p["id"]: p for p in gen_configs.resolve_profiles(cat)}
+        self.assertEqual(profs["child-model"]["efforts"], ["xhigh"])
+
+    def test_profile_overrides_child_family(self):
+        cat = inheritance_catalog()
+        cat["families"][1]["profiles"][0]["set"] = {"c": 4000}
+        profs = {p["id"]: p for p in gen_configs.resolve_profiles(cat)}
+        self.assertEqual(profs["child-model"]["llama"]["c"], 4000)
 
 
 # --------------------------------------------------------------------------
@@ -471,6 +624,20 @@ class TestCli(unittest.TestCase):
             code, out, err = run_main(env.argv("--dry-run"))
             self.assertEqual(code, 1)
             self.assertIn("duplicate profile id", err)
+        finally:
+            env.cleanup()
+
+    def test_extends_cycle_exit_1(self):
+        cat = minimal_catalog()
+        cat["families"] = [
+            {"id": "a", "extends": "b", "profiles": [{"id": "a-model"}]},
+            {"id": "b", "extends": "a", "profiles": [{"id": "b-model"}]},
+        ]
+        env = Env(catalog=cat)
+        try:
+            code, out, err = run_main(env.argv("--dry-run"))
+            self.assertEqual(code, 1)
+            self.assertIn("circular 'extends' chain", err)
         finally:
             env.cleanup()
 
