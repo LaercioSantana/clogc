@@ -77,6 +77,8 @@ providers:
 - The map key is the provider reference name; `name` defaults to the key if omitted.
 - `baseURL` is required. Extra opencode provider fields are passed through.
 - One catalog can populate multiple providers (e.g. `desktop` and `desktop-remote`).
+- Catalog providers are patched into `opencode.json` **by provider ID**; providers in
+  `opencode.json` that are not defined in the catalog are preserved unchanged (§5.2).
 
 ### 4.3 `llama_defaults`
 
@@ -94,7 +96,7 @@ Each family:
 | `model` | string | Default GGUF path for profiles in this family. |
 | `mmproj` | string | Default mmproj path. |
 | `providers` | list | Default providers for profiles in this family. |
-| `efforts` | list | Reasoning-effort presets for this family (e.g. `[xhigh, high, low, off]`). Becomes the opencode model entry's `variants`. A profile may override. |
+| `efforts` | list | Optional. Reasoning-effort presets for this family (e.g. `[xhigh, high, low, off]`). Becomes the opencode model entry's `variants`. A profile may override. **There is no global/default `efforts`:** a family that omits it yields models with no `variants`. |
 | `set` | map | Shared llama.cpp params, inlined into each profile section. |
 | `opencode` | map | Shared opencode model-entry fields (reasoning, tools, cost, limit defaults, etc.). |
 | `profiles` | list | The model configurations (see 4.5). |
@@ -106,7 +108,7 @@ Each profile:
 | Field | Type | Meaning |
 |---|---|---|
 | `id` | string | **Required.** The model ID. Must equal the INI section name and the opencode model key. Globally unique. |
-| `providers` | list | Overrides family `providers`. |
+| `providers` | list | Overrides family `providers`. An explicit empty list (`[]`) marks the profile as **models.ini-only**: it is emitted into `models.ini` but is not exposed under any opencode provider. |
 | `set` | map | llama.cpp overrides. May include `model`, `mmproj`, `lora`, and any llama.cpp param. This is how multiple quants / uploaders / LoRA are expressed. |
 | `opencode` | map | opencode overrides (`context`, `modalities`, etc.). |
 | `efforts` | list | Overrides family `efforts` for this profile. |
@@ -117,8 +119,11 @@ A family with no `profiles` is invalid (a family must produce at least one model
 
 - **llama.cpp params:** `llama_defaults` → `family.set` → `profile.set`.
 - **opencode model fields:** `family.opencode` → `profile.opencode`.
-- **efforts:** `family.efforts` → `profile.efforts`.
+- **efforts:** `family.efforts` → `profile.efforts`. No default: if neither sets
+  `efforts`, the model gets no `variants`.
 - **providers:** `profile.providers` → `family.providers` → all defined providers.
+  An explicit empty list (`providers: []`) is preserved as-is (models.ini-only); it is
+  never replaced by the family/all-defined fallback.
 
 ### 4.7 The ID contract
 
@@ -240,22 +245,29 @@ families:
 - The generated file is authoritative; hand-written comments in the existing `models.ini`
   are **not** preserved on regeneration (use `--backup` to keep the old file).
 
-### 5.2 `opencode.json` (patch, `provider` block only)
+### 5.2 `opencode.json` (patch, provider-by-ID)
 
 - Read the existing `opencode.json`; preserve all top-level keys **except** `provider`.
-- Regenerate `provider` entirely from the catalog:
-  - For each provider in `providers` (catalog order), emit a block with `npm`, `name`,
-    `options.baseURL` (plus any extra provider fields).
+- Patch the `provider` block **by provider ID** — do **not** regenerate it wholesale:
+  - For each provider defined in the catalog (`providers`), replace that provider's
+    entry (if present) or add it, using the generated block: `npm`, `name`,
+    `options.baseURL` (plus any extra provider fields), and `models`.
+  - Providers present in `opencode.json` but **absent from the catalog** are left
+    untouched (e.g. a hand-maintained `desktop test`).
   - Under `models`, for each profile whose resolved `providers` includes this provider,
-    add `models[<profile.id>]`:
+    set `models[<profile.id>]`:
     - `name` = `profile.id` (unless overridden in `opencode`).
     - `reasoning`, `tools`, `cost`, `modalities` from merged opencode fields.
     - `limit`: `context` sets both `limit.context` and `limit.input`; `limit.output`
       defaults to `32768` unless overridden.
     - `variants`: built from resolved `efforts` →
-      `{ <effort>: { reasoningEffort: <effort> } }`.
+      `{ <effort>: { reasoningEffort: <effort> } }`. Emitted **only** when `efforts`
+      is non-empty; a family that does not set `efforts` produces models with no
+      `variants`.
 - The same profile appears under **each** provider in its `providers` list with an
   identical model entry (the `baseURL` differs only at the provider level).
+- A profile with an empty `providers` list (models.ini-only) is **not** added to any
+  provider's `models`; it appears only in `models.ini`.
 
 ### 5.3 Idempotency
 
@@ -329,7 +341,9 @@ Fatal (exit `1`):
 - `providers` non-empty; each has a resolvable `baseURL`.
 - Every profile has a non-empty `id`; IDs are globally unique; no `id` equals a provider
   key/name.
-- Every profile resolves to at least one provider; referenced provider keys exist.
+- Every profile resolves to a list of providers; referenced provider keys exist. An
+  explicit empty list is allowed and means the profile is **models.ini-only** (emitted
+  into `models.ini` but not exposed under any opencode provider).
 - `efforts` entries are non-empty strings.
 - Every family has at least one profile.
 
@@ -342,7 +356,8 @@ Non-fatal (warning to stderr, generation proceeds):
 
 - `gen-configs.py -c catalog.yaml --dry-run` validates and reports without writing.
 - `gen-configs.py -c catalog.yaml` writes `models.ini` and patches `opencode.json`,
-  preserving non-`provider` top-level keys.
+  preserving non-`provider` top-level keys **and** providers in `provider` that are
+  not defined in the catalog (patched provider-by-ID).
 - `--diff` and `--diff --dry-run` produce unified diffs; piping to `patch -p1` reproduces
   the change.
 - Idempotent: a second run yields no diff; `--check` exits `0` when up to date and `2`
@@ -362,6 +377,14 @@ Non-fatal (warning to stderr, generation proceeds):
 5. Implement `--backup` and `--check`.
 6. Logging (`-v` / `-q`) and exit codes as specified.
 7. Diff format: unified with `a/` / `b/` prefixes to stdout, plus optional `--diff-out`.
+8. `opencode.json` is patched **provider-by-ID**: only catalog-defined providers are
+   replaced/added; providers present in `opencode.json` but absent from the catalog
+   (e.g. `desktop test`) are preserved untouched.
+9. `efforts` is an explicit per-family attribute with **no global default**; a family
+   that omits `efforts` produces models with no `variants`.
+10. A profile may be **models.ini-only** via an explicit empty `providers` list (`[]`):
+    it is emitted into `models.ini` but not exposed under any opencode provider. This
+    lets models served by llama.cpp but not surfaced to the agent coexist in one catalog.
 
 ## 10. Future / not in scope
 
